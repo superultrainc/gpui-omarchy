@@ -1647,11 +1647,10 @@ mod tests {
 
         let platform = Arc::new(CosmicTextSystem::new("DejaVu Sans"));
         let font = gpui::font("DejaVu Sans");
-        // This integration check uses a system font with Arabic and Hebrew glyphs.
-        if platform.font_id(&font).is_err() {
-            eprintln!("DejaVu Sans is unavailable");
-            return Ok(());
-        }
+        // DejaVu Sans covers Arabic and Hebrew; a host without it fails here instead of skipping.
+        platform
+            .font_id(&font)
+            .context("DejaVu Sans is required; install fonts-dejavu-core")?;
         let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform)));
         let font_size = px(20.);
         let line_height = px(24.);
@@ -1731,13 +1730,74 @@ mod tests {
 
     #[cfg(all(target_os = "linux", feature = "font-kit"))]
     #[test]
+    fn wrapped_bidi_row_ends_follow_paragraph_direction() -> Result<()> {
+        use gpui::{TextRun, TextSystem, WindowTextSystem, point, px};
+
+        let platform = Arc::new(CosmicTextSystem::new("DejaVu Sans"));
+        let font = gpui::font("DejaVu Sans");
+        platform
+            .font_id(&font)
+            .context("DejaVu Sans is required; install fonts-dejavu-core")?;
+        let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform)));
+        let font_size = px(20.);
+        let line_height = px(24.);
+
+        for (first, second) in [("hello שלום ", "world"), ("שלום hello ", "עולם")] {
+            let text = format!("{first}{second}");
+            let run = TextRun {
+                len: text.len(),
+                font: font.clone(),
+                ..Default::default()
+            };
+            let width_for = |text: &str| {
+                let runs = [TextRun {
+                    len: text.len(),
+                    ..run.clone()
+                }];
+                text_system.layout_line(text, font_size, &runs, None).width
+            };
+            let width = width_for(first).max(width_for(second)) + px(0.1);
+            let layout = text_system.shape_text(
+                text.clone().into(),
+                font_size,
+                &[run],
+                Some(width),
+                None,
+            )?;
+            let line = &layout[0];
+            assert_eq!(line.wrap_boundaries().len(), 1, "{text}");
+            let last = text.char_indices().last().unwrap().0;
+            let end = line.position_for_index(text.len(), line_height).unwrap();
+            let before = line.position_for_index(last, line_height).unwrap();
+            assert_eq!(end.y, line_height, "{text}");
+            let rtl = first.starts_with('ש');
+            if rtl {
+                assert!(end.x < before.x, "{text}");
+            } else {
+                assert!(end.x > before.x, "{text}");
+            }
+
+            let row = line_height + px(1.);
+            let (left, right) = if rtl {
+                (text.len(), first.len())
+            } else {
+                (first.len(), text.len())
+            };
+            let hit = |x| line.index_for_position(point(px(x), row), line_height);
+            assert_eq!(hit(-1.), Err(left), "{text}");
+            assert_eq!(hit(10_000.), Err(right), "{text}");
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "font-kit"))]
+    #[test]
     fn trailing_zero_width_space_stays_on_the_last_row() -> Result<()> {
         let platform = Arc::new(CosmicTextSystem::new("DejaVu Sans"));
         let font = gpui::font("DejaVu Sans");
-        if platform.font_id(&font).is_err() {
-            eprintln!("DejaVu Sans is unavailable");
-            return Ok(());
-        }
+        platform
+            .font_id(&font)
+            .context("DejaVu Sans is required; install fonts-dejavu-core")?;
         let text_system = gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(platform)));
         let text: SharedString = "Warning: this will delete files\u{200b}".into();
         let runs = [gpui::TextRun {

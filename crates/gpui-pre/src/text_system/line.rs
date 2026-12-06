@@ -550,8 +550,8 @@ impl WrappedLine {
         let mut decorations = self.decoration_runs.iter();
         let mut pending = decorations.next().cloned();
         let mut row_decorations = SmallVec::<[DecorationRun; 4]>::new();
-        for (ix, (_, row)) in self.bidi_rows.iter().enumerate() {
-            let mut remaining = row.len;
+        for (ix, row) in self.bidi_rows.iter().enumerate() {
+            let mut remaining = row.layout.len;
             row_decorations.clear();
             while remaining > 0 {
                 let Some(run) = pending.as_mut() else { break };
@@ -565,7 +565,7 @@ impl WrappedLine {
             }
             paint(
                 point(origin.x, origin.y + line_height * ix),
-                row,
+                &row.layout,
                 &row_decorations,
                 &[],
             )?;
