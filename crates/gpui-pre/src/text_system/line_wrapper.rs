@@ -1,6 +1,43 @@
 use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, px};
 use collections::HashMap;
 use std::{borrow::Cow, iter, sync::Arc};
+use unicode_linebreak::{BreakClass, BreakOpportunity, break_property, linebreaks};
+use unicode_segmentation::UnicodeSegmentation;
+
+pub(super) fn line_breaks(text: &str) -> impl Iterator<Item = (usize, BreakOpportunity)> + '_ {
+    linebreaks(text).filter(|&(index, kind)| {
+        // Use word-based wrapping for Korean, a tailoring described in UAX #14.
+        kind == BreakOpportunity::Mandatory
+            || !text[index..].chars().next().is_some_and(is_hangul)
+            || !text[..index].chars().next_back().is_some_and(is_hangul)
+    })
+}
+
+fn is_hangul(character: char) -> bool {
+    matches!(
+        break_property(character as u32),
+        BreakClass::HangulLvSyllable
+            | BreakClass::HangulLvtSyllable
+            | BreakClass::HangulLJamo
+            | BreakClass::HangulVJamo
+            | BreakClass::HangulTJamo
+    )
+}
+
+pub(super) fn break_at(
+    opportunities: &mut iter::Peekable<impl Iterator<Item = (usize, BreakOpportunity)>>,
+    index: usize,
+) -> Option<BreakOpportunity> {
+    while opportunities
+        .peek()
+        .is_some_and(|&(offset, _)| offset < index)
+    {
+        opportunities.next();
+    }
+    opportunities
+        .next_if(|&(offset, _)| offset == index)
+        .map(|(_, kind)| kind)
+}
 
 /// Determines whether to truncate text from the start or end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,69 +94,81 @@ impl LineWrapper {
     ) -> impl Iterator<Item = Boundary> + 'a {
         let mut width = px(0.);
         let mut first_non_whitespace_ix = None;
+        let mut last_non_whitespace_ix = None;
         let mut base_indent = None;
         let mut last_candidate_ix = 0;
         let mut last_candidate_width = px(0.);
         let mut last_wrap_ix = 0;
-        let mut prev_c = '\0';
+        let break_text = match fragments {
+            [LineFragment::Text { text }] => Cow::Borrowed(*text),
+            _ => Cow::Owned(
+                fragments
+                    .iter()
+                    .map(|fragment| fragment.break_text())
+                    .collect(),
+            ),
+        };
         let mut index = 0;
+        let mut break_index = 0;
+        let mut opportunities = line_breaks(&break_text)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .peekable();
+        let mut graphemes = break_text
+            .grapheme_indices(true)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .peekable();
         let mut candidates = fragments
             .iter()
-            .flat_map(move |fragment| fragment.wrap_boundary_candidates())
-            .peekable();
+            .flat_map(|fragment| fragment.wrap_boundary_candidates());
         iter::from_fn(move || {
             for candidate in candidates.by_ref() {
                 let ix = index;
                 index += candidate.len_utf8();
-                let mut new_prev_c = prev_c;
+                let opportunity = break_at(&mut opportunities, break_index);
+                let grapheme_start = graphemes.next_if_eq(&break_index).is_some();
+                if opportunity.is_some()
+                    && last_non_whitespace_ix.is_some_and(|last| last >= last_wrap_ix)
+                {
+                    last_candidate_ix = ix;
+                    last_candidate_width = width;
+                }
                 let item_width = match candidate {
-                    WrapBoundaryCandidate::Char { character: c } => {
-                        if c == '\n' {
+                    WrapBoundaryCandidate::Char { character } => {
+                        break_index += character.len_utf8();
+                        if character == '\n' {
                             continue;
                         }
-
-                        if Self::is_word_char(c) {
-                            if prev_c == ' ' && c != ' ' && first_non_whitespace_ix.is_some() {
-                                last_candidate_ix = ix;
-                                last_candidate_width = width;
-                            }
-                        } else {
-                            // CJK may not be space separated, e.g.: `Hello world你好世界`
-                            if c != ' ' && first_non_whitespace_ix.is_some() {
-                                last_candidate_ix = ix;
-                                last_candidate_width = width;
-                            }
+                        if character != ' ' {
+                            first_non_whitespace_ix.get_or_insert(ix);
+                            last_non_whitespace_ix = Some(ix);
                         }
-
-                        if c != ' ' && first_non_whitespace_ix.is_none() {
-                            first_non_whitespace_ix = Some(ix);
-                        }
-
-                        new_prev_c = c;
-
-                        self.width_for_char(c)
+                        self.width_for_char(character)
                     }
-                    WrapBoundaryCandidate::Element {
-                        width: element_width,
-                        ..
-                    } => {
-                        if prev_c == ' ' && first_non_whitespace_ix.is_some() {
-                            last_candidate_ix = ix;
-                            last_candidate_width = width;
-                        }
-
-                        if first_non_whitespace_ix.is_none() {
-                            first_non_whitespace_ix = Some(ix);
-                        }
-
-                        element_width
+                    WrapBoundaryCandidate::Element { width, .. } => {
+                        break_index += 1;
+                        first_non_whitespace_ix.get_or_insert(ix);
+                        last_non_whitespace_ix = Some(ix);
+                        width
                     }
                 };
 
+                if opportunity == Some(BreakOpportunity::Mandatory) && ix > last_wrap_ix {
+                    last_wrap_ix = ix;
+                    last_candidate_ix = 0;
+                    width = item_width;
+                    return Some(Boundary::new(ix, 0));
+                }
                 width += item_width;
-                if width > wrap_width && ix > last_wrap_ix {
-                    let wrap_at_candidate =
-                        last_candidate_ix > 0 && width - last_candidate_width <= wrap_width;
+                if width > wrap_width
+                    && ix > last_wrap_ix
+                    && grapheme_start
+                    && item_width > Pixels::ZERO
+                {
+                    let wrap_at_candidate = last_candidate_ix > last_wrap_ix
+                        && width - last_candidate_width <= wrap_width;
 
                     let carried_width = if wrap_at_candidate {
                         width - last_candidate_width
@@ -178,8 +227,6 @@ impl LineWrapper {
 
                     return Some(Boundary::new(last_wrap_ix, next_indent));
                 }
-
-                prev_c = new_prev_c;
             }
 
             None
@@ -388,14 +435,20 @@ impl LineWrapper {
         let mut width = px(0.);
         let mut line = 0usize;
         let mut first_non_whitespace_ix = None;
+        let mut last_non_whitespace_ix = None;
         let mut last_candidate_ix = 0usize;
         let mut last_candidate_width = px(0.);
         let mut last_wrap_ix = 0usize;
-        let mut prev_c = '\0';
+        let mut opportunities = line_breaks(&text).peekable();
+        let mut graphemes = text
+            .grapheme_indices(true)
+            .map(|(index, _)| index)
+            .peekable();
         let mut indent: Option<u32> = None;
         let mut truncate_ix = 0usize;
 
         for (ix, c) in text.char_indices() {
+            let grapheme_start = graphemes.next_if_eq(&ix).is_some();
             if c == '\n' {
                 if line >= max_lines - 1 && !text[ix + 1..].trim().is_empty() {
                     // Newline on the last allowed line with real content
@@ -417,10 +470,10 @@ impl LineWrapper {
                 line += 1;
                 width = px(0.);
                 first_non_whitespace_ix = None;
+                last_non_whitespace_ix = None;
                 last_candidate_ix = 0;
                 last_candidate_width = px(0.);
                 last_wrap_ix = ix + 1;
-                prev_c = '\0';
                 indent = None;
                 truncate_ix = ix + 1;
                 continue;
@@ -428,25 +481,27 @@ impl LineWrapper {
 
             let char_width = self.width_for_char(c);
 
-            if Self::is_word_char(c) {
-                if prev_c == ' ' && first_non_whitespace_ix.is_some() {
-                    last_candidate_ix = ix;
-                    last_candidate_width = width;
-                }
-            } else if c != ' ' && first_non_whitespace_ix.is_some() {
+            if break_at(&mut opportunities, ix).is_some()
+                && last_non_whitespace_ix.is_some_and(|last| last >= last_wrap_ix)
+            {
                 last_candidate_ix = ix;
                 last_candidate_width = width;
             }
 
-            if c != ' ' && first_non_whitespace_ix.is_none() {
-                first_non_whitespace_ix = Some(ix);
+            if c != ' ' {
+                first_non_whitespace_ix.get_or_insert(ix);
+                last_non_whitespace_ix = Some(ix);
             }
 
             width += char_width;
 
             if line < max_lines - 1 {
                 // Before the last line: replicate wrap_line's boundary logic.
-                if width > wrap_width && ix > last_wrap_ix {
+                if width > wrap_width
+                    && ix > last_wrap_ix
+                    && grapheme_start
+                    && char_width > Pixels::ZERO
+                {
                     if let (None, Some(first_nw)) = (indent, first_non_whitespace_ix) {
                         indent = Some(Self::MAX_INDENT.min((first_nw - last_wrap_ix) as u32));
                     }
@@ -488,60 +543,18 @@ impl LineWrapper {
                     return (result, Cow::Owned(runs));
                 }
             }
-
-            prev_c = c;
         }
 
         // Text fits within max_lines without truncation.
+        drop(opportunities);
         (text, Cow::Borrowed(runs))
-    }
-
-    /// Any character in this list should be treated as a word character,
-    /// meaning it can be part of a word that should not be wrapped.
-    pub(crate) fn is_word_char(c: char) -> bool {
-        // ASCII alphanumeric characters, for English, numbers: `Hello123`, etc.
-        c.is_ascii_alphanumeric() ||
-        // Latin script in Unicode for French, German, Spanish, etc.
-        // Latin-1 Supplement
-        // https://en.wikipedia.org/wiki/Latin-1_Supplement
-        matches!(c, '\u{00C0}'..='\u{00FF}') ||
-        // Latin Extended-A
-        // https://en.wikipedia.org/wiki/Latin_Extended-A
-        matches!(c, '\u{0100}'..='\u{017F}') ||
-        // Latin Extended-B
-        // https://en.wikipedia.org/wiki/Latin_Extended-B
-        matches!(c, '\u{0180}'..='\u{024F}') ||
-        // Cyrillic for Russian, Ukrainian, etc.
-        // https://en.wikipedia.org/wiki/Cyrillic_script_in_Unicode
-        matches!(c, '\u{0400}'..='\u{04FF}') ||
-
-        // Vietnamese (https://vietunicode.sourceforge.net/charset/)
-        matches!(c, '\u{1E00}'..='\u{1EFF}') || // Latin Extended Additional
-        matches!(c, '\u{0300}'..='\u{036F}') || // Combining Diacritical Marks
-
-        // Bengali (https://en.wikipedia.org/wiki/Bengali_(Unicode_block))
-        matches!(c, '\u{0980}'..='\u{09FF}') ||
-
-        // Some other known special characters that should be treated as word characters,
-        // e.g. `a-b`, `var_name`, `I'm`/`won’t`, '@mention`, `#hashtag`, `100%`, `3.1415`,
-        // `2^3`, `a~b`, `a=1`, `Self::new`, etc. Trailing punctuation like `,`, `.`, `:`, `;`
-        // is included so it stays attached to the preceding word when wrapping.
-        matches!(c, '-' | '_' | '.' | '\'' | '’' | '‘' | '$' | '%' | '@' | '#' | '^' | '~' | ',' | '=' | ':' | ';') ||
-        // Closing punctuation never starts a line (UAX #14 LB13: no break
-        // before `!`, `)`, `]`, `}`, closing quotes or an ellipsis) — `plz!`,
-        // `see)`, `quoted”` wrap as one word instead of orphaning the mark on
-        // the next line. `/` and `?` stay break opportunities so long paths
-        // and URLs (`a/b`, `foo?b=2`) can wrap.
-        matches!(c, '!' | ')' | ']' | '}' | '"' | '”' | '»' | '…') ||
-        // `⋯` character is special used in Zed, to keep this at the end of the line.
-        matches!(c, '⋯') ||
-
-        // Non-breaking glue characters
-        matches!(c, '\u{202F}' | '\u{00A0}' | '\u{2011}')
     }
 
     #[inline(always)]
     fn width_for_char(&mut self, c: char) -> Pixels {
+        if c == '\u{200b}' {
+            return Pixels::ZERO;
+        }
         if (c as u32) < 128 {
             if let Some(cached_width) = self.cached_ascii_char_widths[c as usize] {
                 cached_width
@@ -688,6 +701,14 @@ impl<'a> LineFragment<'a> {
         LineFragment::Element { width, len_utf8 }
     }
 
+    fn break_text(&self) -> &str {
+        match self {
+            Self::Text { text } => text,
+            // Inline elements use the same break behavior as an indivisible word.
+            Self::Element { .. } => "a",
+        }
+    }
+
     fn wrap_boundary_candidates(&self) -> impl Iterator<Item = WrapBoundaryCandidate> {
         let text = match self {
             LineFragment::Text { text } => text,
@@ -764,6 +785,60 @@ mod tests {
                 ..Default::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn wraps_at_unicode_word_boundaries() {
+        let mut wrapper = build_wrapper();
+        for (first, separator, second) in super::super::line_layout::tests::WORD_BREAK_CASES {
+            let prefix = format!("{first}{separator}");
+            let text = format!("{prefix}{second}");
+            let mut measure = |text: &str| -> Pixels {
+                text.chars()
+                    .map(|character| wrapper.width_for_char(character))
+                    .sum()
+            };
+            let width = measure(&prefix).max(measure(second)) + px(0.1);
+            assert_eq!(
+                wrapper
+                    .wrap_line(
+                        &[LineFragment::text(&text)],
+                        width,
+                        IndentAdjustment::NoIndent
+                    )
+                    .collect::<Vec<_>>(),
+                [Boundary::new(prefix.len(), 0)],
+                "{text}",
+            );
+
+            let first_character = first.chars().next().unwrap();
+            let narrow_width = wrapper.width_for_char(first_character) + px(0.1);
+            let first_grapheme_len = first.graphemes(true).next().unwrap().len();
+            assert_eq!(
+                wrapper
+                    .wrap_line(
+                        &[LineFragment::text(first)],
+                        narrow_width,
+                        IndentAdjustment::NoIndent
+                    )
+                    .next()
+                    .map(|boundary| boundary.ix),
+                Some(first_grapheme_len),
+                "{first}",
+            );
+        }
+
+        let width = wrapper.width_for_char('你') * 3.0 + px(0.1);
+        assert_eq!(
+            wrapper
+                .wrap_line(
+                    &[LineFragment::text("你好，世界")],
+                    width,
+                    IndentAdjustment::NoIndent
+                )
+                .collect::<Vec<_>>(),
+            [Boundary::new("你好，".len(), 0)],
+        );
     }
 
     #[test]
@@ -1194,88 +1269,6 @@ mod tests {
         perform_test("abcdefgh…", &[4, 4, 4], &[4, 4, 3]);
     }
 
-    #[test]
-    fn test_is_word_char() {
-        #[track_caller]
-        fn assert_word(word: &str) {
-            for c in word.chars() {
-                assert!(
-                    LineWrapper::is_word_char(c),
-                    "assertion failed for '{}' (unicode 0x{:x})",
-                    c,
-                    c as u32
-                );
-            }
-        }
-
-        #[track_caller]
-        fn assert_not_word(word: &str) {
-            let found = word.chars().any(|c| !LineWrapper::is_word_char(c));
-            assert!(found, "assertion failed for '{}'", word);
-        }
-
-        assert_word("Hello123");
-        assert_word("non-English");
-        assert_word("var_name");
-        assert_word("123456");
-        assert_word("3.1415");
-        assert_word("10^2");
-        assert_word("1~2");
-        assert_word("100%");
-        assert_word("@mention");
-        assert_word("#hashtag");
-        assert_word("$variable");
-        assert_word("a=1");
-        assert_word("Self::is_word_char");
-        assert_word("on;");
-        assert_word("more⋯");
-        assert_word("won’t");
-        assert_word("‘twas");
-        assert_word("plz!");
-        assert_word("see)");
-        assert_word("quoted”");
-        assert_word("well…");
-
-        // Space
-        assert_not_word("foo bar");
-
-        // URL case
-        assert_word("github.com");
-        assert_not_word("zed-industries/zed");
-        assert_not_word("zed-industries\\zed");
-        assert_not_word("a=1&b=2");
-        assert_not_word("foo?b=2");
-
-        // Latin-1 Supplement
-        assert_word("ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏ");
-        // Latin Extended-A
-        assert_word("ĀāĂăĄąĆćĈĉĊċČčĎď");
-        // Latin Extended-B
-        assert_word("ƀƁƂƃƄƅƆƇƈƉƊƋƌƍƎƏ");
-        // Cyrillic
-        assert_word("АБВГДЕЖЗИЙКЛМНОП");
-        // Vietnamese (https://github.com/zed-industries/zed/issues/23245)
-        assert_word("ThậmchíđếnkhithuachạychúngcònnhẫntâmgiếtnốtsốđôngtùchínhtrịởYênBáivàCaoBằng");
-        // Bengali
-        assert_word("গিয়েছিলেন");
-        assert_word("ছেলে");
-        assert_word("হচ্ছিল");
-
-        // non-word characters
-        assert_not_word("你好");
-        assert_not_word("안녕하세요");
-        assert_not_word("こんにちは");
-        assert_not_word("😀😁😂");
-        assert_not_word("()[]{}<>");
-
-        // Non-breaking ("Glue") characters, see https://www.unicode.org/reports/tr14/
-        // (https://github.com/zed-industries/zed/issues/59664)
-        assert_word("\u{202F}"); // NNBSP " "
-        assert_word("\u{00A0}"); // NBSP " "
-        assert_word("\u{2011}"); // NBH "‑"
-    }
-
-    // For compatibility with the test macro
     #[cfg(target_os = "macos")]
     use crate as gpui;
 

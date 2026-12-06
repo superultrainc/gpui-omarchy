@@ -597,6 +597,15 @@ version = "2.0.12"
 [dependencies.ttf-parser]
 version = "0.25"
 
+[dependencies.unicode-bidi]
+version = "0.3.18"
+
+[dependencies.unicode-linebreak]
+version = "0.1.5"
+
+[dependencies.unicode-segmentation]
+version = "1.13.3"
+
 [dependencies.url]
 version = "2.2"
 

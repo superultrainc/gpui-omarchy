@@ -1640,47 +1640,121 @@ mod tests {
         Ok(())
     }
 
-    /// cosmic-text sums word widths to get a line's width but accumulates glyph
-    /// advances to position glyphs, so a trailing zero-advance glyph (here a
-    /// zero-width space) can land a few ulps past the width. When that glyph is a
-    /// wrap boundary, the row before it extends past the line's width, and hit
-    /// testing in that sliver used to panic (ZED-BW8, ZED-75K, ZED-81Z).
-    #[cfg(not(feature = "ci-exclude-bundled-font-tests"))]
+    #[cfg(all(target_os = "linux", feature = "font-kit"))]
     #[test]
-    fn index_for_position_past_line_width() -> Result<()> {
-        let text_system = Arc::new(gpui::TextSystem::new(Arc::new(text_system()?)));
-        let window_text_system = gpui::WindowTextSystem::new(text_system);
+    fn wrapped_bidi_rows_keep_logical_order() -> Result<()> {
+        use gpui::{TextRun, TextSystem, WindowTextSystem, point, px};
+
+        let platform = Arc::new(CosmicTextSystem::new("DejaVu Sans"));
+        let font = gpui::font("DejaVu Sans");
+        // This integration check uses a system font with Arabic and Hebrew glyphs.
+        if platform.font_id(&font).is_err() {
+            eprintln!("DejaVu Sans is unavailable");
+            return Ok(());
+        }
+        let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform)));
+        let font_size = px(20.);
+        let line_height = px(24.);
+
+        for (first, second, latin, rtl_word) in [
+            ("مرحبا بكم ", "أهلا وسهلا", None, "أهلا"),
+            ("שלום חברים ", "בוקר טוב", None, "בוקר"),
+            ("مرحبا بالعالم ", "GPUI42 هنا", Some("GPUI42"), "هنا"),
+        ] {
+            let text = format!("{first}{second}");
+            let run = TextRun {
+                len: text.len(),
+                font: font.clone(),
+                ..Default::default()
+            };
+            let width_for = |text: &str| {
+                text_system
+                    .layout_line(
+                        text,
+                        font_size,
+                        &[TextRun {
+                            len: text.len(),
+                            ..run.clone()
+                        }],
+                        None,
+                    )
+                    .width
+            };
+            let width = width_for(first).max(width_for(second)) + px(0.1);
+            let layout = text_system.shape_text(
+                text.clone().into(),
+                font_size,
+                std::slice::from_ref(&run),
+                Some(width),
+                None,
+            )?;
+            let line = &layout[0];
+            assert_eq!(line.wrap_boundaries().len(), 1, "{text}");
+            let position = |index| line.position_for_index(index, line_height).unwrap();
+            let boundary = line.wrap_boundaries()[0];
+            assert_eq!(
+                line.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index,
+                first.len()
+            );
+            assert_eq!(position(0).y, px(0.), "{text}");
+            assert_eq!(position(first.len()).y, line_height, "{text}");
+            assert_eq!(position(text.len() - 1).y, line_height, "{text}");
+            assert!(
+                position(0).x > position(first.find(' ').unwrap() + 1).x,
+                "{text}"
+            );
+            let left = line
+                .index_for_position(point(px(0.5), px(1.)), line_height)
+                .unwrap();
+            assert!(left > 0 && left < first.len(), "{text}");
+            if let Some(latin) = latin {
+                assert!(position(first.len()).x < position(first.len() + latin.len() - 1).x);
+                assert!(position(first.len()).x > position(text.find(rtl_word).unwrap()).x);
+            } else {
+                assert!(
+                    position(first.len()).x > position(text.len() - 1).x,
+                    "{text}"
+                );
+            }
+
+            let clamped = text_system.shape_text(
+                text.into(),
+                font_size,
+                std::slice::from_ref(&run),
+                Some(width),
+                Some(1),
+            )?;
+            assert!(clamped[0].wrap_boundaries().is_empty());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "font-kit"))]
+    #[test]
+    fn trailing_zero_width_space_stays_on_the_last_row() -> Result<()> {
+        let platform = Arc::new(CosmicTextSystem::new("DejaVu Sans"));
+        let font = gpui::font("DejaVu Sans");
+        if platform.font_id(&font).is_err() {
+            eprintln!("DejaVu Sans is unavailable");
+            return Ok(());
+        }
+        let text_system = gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(platform)));
         let text: SharedString = "Warning: this will delete files\u{200b}".into();
         let runs = [gpui::TextRun {
             len: text.len(),
-            font: gpui::font("IBM Plex Sans"),
+            font,
             ..Default::default()
         }];
-        let lines =
-            window_text_system.shape_text(text, gpui::px(14.), &runs, Some(gpui::px(4.)), None)?;
+        let lines = text_system.shape_text(text, gpui::px(14.), &runs, Some(gpui::px(4.)), None)?;
         let line = &lines[0];
-        let width = line.unwrapped_layout.width;
-        let boundary_glyph = |row: usize| {
-            let boundary = line.wrap_boundaries()[row];
-            &line.runs()[boundary.run_ix].glyphs[boundary.glyph_ix]
-        };
-        let row = (1..line.wrap_boundaries().len())
-            .find(|row| boundary_glyph(*row).position.x > width)
-            .expect("trailing zero-width space should be a wrap boundary past the line width");
-        let row_start_x = f32::from(boundary_glyph(row - 1).position.x);
-        let row_end = boundary_glyph(row);
-
-        let mut x = f32::from(width) - row_start_x;
-        while x + row_start_x < f32::from(width) {
-            x = x.next_up();
+        for boundary in line.wrap_boundaries() {
+            let glyph = &line.runs()[boundary.run_ix].glyphs[boundary.glyph_ix];
+            assert_ne!(&line.text[glyph.index..], "\u{200b}");
         }
-        assert!(gpui::px(x + row_start_x) < row_end.position.x);
-
-        let line_height = gpui::px(20.);
-        let position = gpui::point(gpui::px(x), line_height * row as f32 + gpui::px(1.));
-        assert_eq!(
-            line.index_for_position(position, line_height),
-            Err(row_end.index)
+        let last_row = gpui::px(20.) * line.wrap_boundaries().len();
+        assert!(
+            line.index_for_position(gpui::point(gpui::px(100.), last_row), gpui::px(20.))
+                .is_err()
         );
         Ok(())
     }

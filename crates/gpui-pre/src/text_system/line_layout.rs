@@ -12,7 +12,10 @@ use std::{
     },
 };
 
-use super::LineWrapper;
+use super::line_wrapper::{break_at, line_breaks};
+use unicode_bidi::{BidiInfo, Level};
+use unicode_linebreak::BreakOpportunity;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// A laid out and styled line of text
 #[derive(Default, Debug)]
@@ -197,77 +200,105 @@ impl LineLayout {
         max_lines: Option<usize>,
     ) -> SmallVec<[WrapBoundary; 1]> {
         let mut boundaries = SmallVec::new();
-        let mut first_non_whitespace_ix = None;
-        let mut last_candidate_ix = None;
-        let mut last_candidate_x = px(0.);
-        let mut last_boundary = WrapBoundary {
-            run_ix: 0,
-            glyph_ix: 0,
-        };
-        let mut last_boundary_x = px(0.);
-        let mut prev_ch = '\0';
-        let mut glyphs = self
+        let max_breaks = max_lines.map_or(usize::MAX, |lines| lines.saturating_sub(1));
+        if max_breaks == 0
+            || (self.width <= wrap_width
+                && !line_breaks(text)
+                    .any(|(ix, kind)| ix < text.len() && kind == BreakOpportunity::Mandatory))
+        {
+            return boundaries;
+        }
+
+        let mut glyphs: SmallVec<[_; 32]> = self
             .runs
             .iter()
             .enumerate()
-            .flat_map(move |(run_ix, run)| {
-                run.glyphs.iter().enumerate().map(move |(glyph_ix, glyph)| {
-                    let character = text[glyph.index..].chars().next().unwrap();
-                    (
-                        WrapBoundary { run_ix, glyph_ix },
-                        character,
-                        glyph.position.x,
-                    )
-                })
+            .flat_map(|(run_ix, run)| {
+                run.glyphs
+                    .iter()
+                    .enumerate()
+                    .map(move |(glyph_ix, glyph)| (WrapBoundary { run_ix, glyph_ix }, glyph))
             })
-            .peekable();
+            .filter(|&(_, glyph)| glyph.index < text.len())
+            .collect();
 
-        while let Some((boundary, ch, x)) = glyphs.next() {
-            if ch == '\n' {
-                continue;
-            }
-
-            // Here is very similar to `LineWrapper::wrap_line` to determine text wrapping,
-            // but there are some differences, so we have to duplicate the code here.
-            if LineWrapper::is_word_char(ch) {
-                if prev_ch == ' ' && ch != ' ' && first_non_whitespace_ix.is_some() {
-                    last_candidate_ix = Some(boundary);
-                    last_candidate_x = x;
-                }
-            } else {
-                if ch != ' ' && first_non_whitespace_ix.is_some() {
-                    last_candidate_ix = Some(boundary);
-                    last_candidate_x = x;
-                }
-            }
-
-            if ch != ' ' && first_non_whitespace_ix.is_none() {
-                first_non_whitespace_ix = Some(boundary);
-            }
-
-            let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
-            let width = next_x - last_boundary_x;
-
-            if width > wrap_width && boundary > last_boundary {
-                // When used line_clamp, we should limit the number of lines.
-                if let Some(max_lines) = max_lines
-                    && boundaries.len() >= max_lines.saturating_sub(1)
-                {
-                    break;
-                }
-
-                if let Some(last_candidate_ix) = last_candidate_ix.take() {
-                    last_boundary = last_candidate_ix;
-                    last_boundary_x = last_candidate_x;
-                } else {
-                    last_boundary = boundary;
-                    last_boundary_x = x;
-                }
-                boundaries.push(last_boundary);
-            }
-            prev_ch = ch;
+        // Adjacent visual x positions give advances. Associate each advance
+        // with its byte index before walking the clusters in logical order.
+        if !glyphs.is_sorted_by(|a, b| a.1.position.x <= b.1.position.x) {
+            glyphs.sort_by(|a, b| f32::from(a.1.position.x).total_cmp(&f32::from(b.1.position.x)));
+        }
+        let mut clusters: SmallVec<[_; 32]> = glyphs
+            .iter()
+            .enumerate()
+            .map(|(ix, &(boundary, glyph))| {
+                let next_x = glyphs
+                    .get(ix + 1)
+                    .map_or(self.width, |(_, next)| next.position.x);
+                (
+                    glyph.index,
+                    boundary,
+                    (next_x - glyph.position.x).max(Pixels::ZERO),
+                )
+            })
+            .collect();
+        if !clusters.is_sorted_by_key(|cluster| cluster.0) {
+            clusters.sort_unstable_by_key(|cluster| cluster.0);
         }
 
+        let mut graphemes = text.grapheme_indices(true).peekable();
+        let mut opportunities = line_breaks(text).peekable();
+        let mut clusters = clusters.into_iter().peekable();
+        let mut width = Pixels::ZERO;
+        let mut last_wrap = 0;
+        let mut candidate = None;
+        let mut last_non_space = None;
+
+        while let Some((index, boundary, mut advance)) = clusters.next() {
+            while graphemes.peek().is_some_and(|&(start, _)| start < index) {
+                graphemes.next();
+            }
+            let can_split = graphemes.peek().is_some_and(|&(start, _)| start == index);
+            let limit = if can_split {
+                let (_, grapheme) = graphemes.next().unwrap();
+                index + grapheme.len()
+            } else {
+                index + 1
+            };
+            while let Some((_, _, next_advance)) = clusters.next_if(|cluster| cluster.0 < limit) {
+                advance += next_advance;
+            }
+
+            let opportunity = break_at(&mut opportunities, index);
+            let mandatory = opportunity == Some(BreakOpportunity::Mandatory);
+            if opportunity.is_some() && last_non_space.is_some_and(|last| last >= last_wrap) {
+                candidate = Some((index, boundary, width));
+            }
+            let is_space = text[index..].starts_with(' ');
+            if !is_space {
+                last_non_space = Some(index);
+            }
+            width += advance;
+            // Zero-advance glyphs belong to the current row even if a
+            // preceding cluster was wider than the available space.
+            if index > last_wrap
+                && (mandatory
+                    || (can_split
+                        && advance > Pixels::ZERO
+                        && width > wrap_width
+                        && (!is_space || last_non_space.is_none_or(|last| last < last_wrap))))
+            {
+                let (index, boundary, prefix_width) = candidate
+                    .take()
+                    .filter(|_| !mandatory)
+                    .unwrap_or((index, boundary, width - advance));
+                last_wrap = index;
+                width -= prefix_width;
+                boundaries.push(boundary);
+                if boundaries.len() == max_breaks {
+                    break;
+                }
+            }
+        }
         boundaries
     }
 }
@@ -283,6 +314,9 @@ pub struct WrappedLineLayout {
 
     /// The width of the line, if it was wrapped
     pub wrap_width: Option<Pixels>,
+
+    // Rows with bidi text are shaped separately, in logical row order.
+    pub(super) bidi_rows: Vec<(usize, LineLayout)>,
 }
 
 /// A boundary at which a line was wrapped
@@ -374,6 +408,32 @@ impl WrappedLineLayout {
     ) -> Result<usize, usize> {
         let wrapped_line_ix = (position.y / line_height) as usize;
 
+        if !self.bidi_rows.is_empty() {
+            let Some((start, row)) = self.bidi_rows.get(wrapped_line_ix) else {
+                return Err(0);
+            };
+            let glyphs = row.runs.iter().flat_map(|run| &run.glyphs);
+            if position.x < Pixels::ZERO {
+                return Err(*start + glyphs.clone().next().map_or(0, |glyph| glyph.index));
+            }
+            if position.x >= row.width {
+                return Err(*start + glyphs.last().map_or(row.len, |glyph| glyph.index));
+            }
+            let local_index = if closest {
+                glyphs
+                    .min_by(|a, b| {
+                        f32::from((position.x - a.position.x).abs())
+                            .total_cmp(&f32::from((position.x - b.position.x).abs()))
+                    })
+                    .map(|glyph| glyph.index)
+            } else {
+                row.index_for_x(position.x)
+            };
+            return local_index
+                .map(|index| *start + index)
+                .ok_or(*start + row.len);
+        }
+
         let wrapped_line_start_index;
         let wrapped_line_start_x;
         if wrapped_line_ix > 0 {
@@ -426,6 +486,26 @@ impl WrappedLineLayout {
 
     /// Returns the pixel position for the given byte index.
     pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
+        if !self.bidi_rows.is_empty() {
+            let row_ix = self
+                .bidi_rows
+                .partition_point(|(start, _)| *start <= index)
+                .checked_sub(1)?;
+            let (start, row) = &self.bidi_rows[row_ix];
+            let local = index - *start;
+            if local > row.len {
+                return None;
+            }
+            let x = row
+                .runs
+                .iter()
+                .flat_map(|run| &run.glyphs)
+                .filter(|glyph| glyph.index <= local)
+                .max_by_key(|glyph| glyph.index)
+                .map_or(Pixels::ZERO, |glyph| glyph.position.x);
+            return Some(point(x, line_height * row_ix));
+        }
+
         let mut line_start_ix = 0;
         let mut line_end_indices = self
             .wrap_boundaries
@@ -617,6 +697,7 @@ impl LineLayoutCache {
             font_size,
             runs,
             wrap_width,
+            max_lines,
             force_width: None,
         } as &dyn AsCacheKeyRef;
 
@@ -642,7 +723,25 @@ impl LineLayoutCache {
             } else {
                 SmallVec::new()
             };
+            let bidi_rows = if wrap_boundaries.is_empty() || text.is_ascii() {
+                Vec::new()
+            } else {
+                let bidi = BidiInfo::new(&text, None);
+                if bidi.has_rtl() {
+                    self.shape_bidi_rows(
+                        &text,
+                        font_size,
+                        runs,
+                        &unwrapped_layout,
+                        &wrap_boundaries,
+                        &bidi,
+                    )
+                } else {
+                    Vec::new()
+                }
+            };
             let layout = Arc::new(WrappedLineLayout {
+                bidi_rows,
                 unwrapped_layout,
                 wrap_boundaries,
                 wrap_width,
@@ -652,6 +751,7 @@ impl LineLayoutCache {
                 font_size,
                 runs: SmallVec::from(runs),
                 wrap_width,
+                max_lines,
                 force_width: None,
             });
 
@@ -663,6 +763,107 @@ impl LineLayoutCache {
 
             layout
         }
+    }
+
+    fn shape_bidi_rows(
+        &self,
+        text: &str,
+        font_size: Pixels,
+        runs: &[FontRun],
+        layout: &LineLayout,
+        boundaries: &[WrapBoundary],
+        bidi: &BidiInfo<'_>,
+    ) -> Vec<(usize, LineLayout)> {
+        let mut start = 0;
+        let mut font_runs = runs.iter().copied();
+        let mut pending = font_runs.next();
+        let mut row_runs = SmallVec::<[FontRun; 4]>::new();
+        let mut rows = Vec::with_capacity(boundaries.len() + 1);
+
+        for end in boundaries
+            .iter()
+            .map(|boundary| layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index)
+            .chain([text.len()])
+        {
+            let mut remaining = end - start;
+            row_runs.clear();
+            while remaining > 0 {
+                let Some(run) = pending.as_mut() else { break };
+                let len = remaining.min(run.len);
+                row_runs.push(FontRun {
+                    len,
+                    font_id: run.font_id,
+                });
+                remaining -= len;
+                run.len -= len;
+                if run.len == 0 {
+                    pending = font_runs.next();
+                }
+            }
+
+            let row = &text[start..end];
+            let paragraph = bidi
+                .paragraphs
+                .partition_point(|paragraph| paragraph.range.end <= start);
+            let level = bidi
+                .paragraphs
+                .get(paragraph)
+                .map_or(Level::ltr(), |paragraph| paragraph.level);
+            // A continuation can start with a token in the opposite direction.
+            // Keep the paragraph's base level when shaping that row.
+            let mut marked = String::new();
+            let mut prefix = 0;
+            if BidiInfo::new(row, None)
+                .paragraphs
+                .first()
+                .is_some_and(|paragraph| paragraph.level != level)
+            {
+                marked.push(if level.is_rtl() {
+                    '\u{200f}'
+                } else {
+                    '\u{200e}'
+                });
+                prefix = marked.len();
+                marked.push_str(row);
+                if let Some(run) = row_runs.first_mut() {
+                    run.len += prefix;
+                }
+            }
+            let mut shaped = self.platform_text_system.layout_line(
+                if prefix == 0 { row } else { &marked },
+                font_size,
+                &row_runs,
+            );
+            let mut glyphs: Vec<_> = shaped
+                .runs
+                .drain(..)
+                .flat_map(|run| {
+                    run.glyphs.into_iter().filter_map(move |mut glyph| {
+                        glyph.index = glyph.index.checked_sub(prefix)?;
+                        Some((run.font_id, glyph))
+                    })
+                })
+                .collect();
+            glyphs.sort_by(|(_, a), (_, b)| {
+                f32::from(a.position.x).total_cmp(&f32::from(b.position.x))
+            });
+            for (font_id, glyph) in glyphs {
+                if let Some(run) = shaped.runs.last_mut().filter(|run| run.font_id == font_id) {
+                    run.glyphs.push(glyph);
+                } else {
+                    shaped.runs.push(ShapedRun {
+                        font_id,
+                        glyphs: vec![glyph],
+                    });
+                }
+            }
+            shaped.len = row.len();
+            shaped.ascent = layout.ascent;
+            shaped.descent = layout.descent;
+            rows.push((start, shaped));
+            start = end;
+        }
+        rows
     }
 
     pub fn layout_line<Text>(
@@ -682,6 +883,7 @@ impl LineLayoutCache {
             font_size,
             runs,
             wrap_width: None,
+            max_lines: None,
             force_width,
         } as &dyn AsCacheKeyRef;
 
@@ -710,6 +912,7 @@ impl LineLayoutCache {
                 font_size,
                 runs: SmallVec::from(runs),
                 wrap_width: None,
+                max_lines: None,
                 force_width,
             });
             let layout = Arc::new(layout);
@@ -939,6 +1142,7 @@ struct CacheKey {
     font_size: Pixels,
     runs: SmallVec<[FontRun; 1]>,
     wrap_width: Option<Pixels>,
+    max_lines: Option<usize>,
     force_width: Option<Pixels>,
 }
 
@@ -948,6 +1152,7 @@ struct CacheKeyRef<'a> {
     font_size: Pixels,
     runs: &'a [FontRun],
     wrap_width: Option<Pixels>,
+    max_lines: Option<usize>,
     force_width: Option<Pixels>,
 }
 
@@ -1040,6 +1245,7 @@ impl AsCacheKeyRef for CacheKey {
             font_size: self.font_size,
             runs: self.runs.as_slice(),
             wrap_width: self.wrap_width,
+            max_lines: self.max_lines,
             force_width: self.force_width,
         }
     }
@@ -1070,9 +1276,112 @@ impl AsCacheKeyRef for CacheKeyRef<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::GlyphId;
+
+    pub(in crate::text_system) const WORD_BREAK_CASES: &[(&str, &str, &str)] = &[
+        ("hello", " ", "world"),
+        ("Привет", " ", "миру"),
+        ("Γεια", " ", "κόσμε"),
+        ("مرحبا", " ", "العالم"),
+        ("שלום", " ", "עולם"),
+        ("سلام", " ", "جهان"),
+        ("خوش", " ", "آمدید"),
+        ("नमस्ते", " ", "दुनिया"),
+        ("வணக்கம்", " ", "உலகம்"),
+        ("ආයුබෝවන්", " ", "ලෝකය"),
+        ("안녕하세요", " ", "반가워요"),
+        ("ภาษา", "\u{200b}", "ไทย"),
+    ];
+
+    #[test]
+    fn shaped_clusters_use_unicode_breaks() {
+        for &(first, separator, second) in WORD_BREAK_CASES {
+            let prefix = format!("{first}{separator}");
+            let text = format!("{prefix}{second}");
+            let mut x = 0.0;
+            let glyphs = text
+                .grapheme_indices(true)
+                .map(|(index, grapheme)| {
+                    let glyph = glyph_at(x, index);
+                    if grapheme != "\u{200b}" {
+                        x += 1.0;
+                    }
+                    glyph
+                })
+                .collect();
+            let mut layout = make_layout(glyphs);
+            layout.width = px(x);
+            let width = prefix
+                .graphemes(true)
+                .filter(|&g| g != "\u{200b}")
+                .count()
+                .max(second.graphemes(true).count());
+            let boundaries = layout.compute_wrap_boundaries(&text, px(width as f32), None);
+            assert_eq!(boundaries.len(), 1, "{text}");
+            assert_eq!(
+                layout.runs[0].glyphs[boundaries[0].glyph_ix].index,
+                prefix.len(),
+                "{text}"
+            );
+
+            let first_grapheme = first.graphemes(true).next().unwrap();
+            let boundaries = layout.compute_wrap_boundaries(&text, px(1.), None);
+            assert_eq!(
+                layout.runs[0].glyphs[boundaries[0].glyph_ix].index,
+                first_grapheme.len(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn rtl_and_mixed_wrap_boundaries_follow_logical_bytes() {
+        for (first, second) in [
+            ("مرحبا بكم ", "أهلا وسهلا"),
+            ("שלום חברים ", "בוקר טוב"),
+            ("مرحبا بكم ", "GPUI42 هنا"),
+        ] {
+            let text = format!("{first}{second}");
+            let bidi = BidiInfo::new(&text, None);
+            let starts: Vec<_> = text.grapheme_indices(true).map(|(idx, _)| idx).collect();
+            let levels: Vec<_> = starts.iter().map(|&idx| bidi.levels[idx]).collect();
+            let visual = BidiInfo::reorder_visual(&levels);
+            let glyphs = visual
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(x, &logical)| glyph_at(x as f32, starts[logical]))
+                .collect();
+            let mut layout = make_layout(glyphs);
+            layout.width = px(starts.len() as f32);
+            let width = px(first
+                .graphemes(true)
+                .count()
+                .max(second.graphemes(true).count()) as f32);
+            let boundaries = layout.compute_wrap_boundaries(&text, width, None);
+            assert_eq!(boundaries.len(), 1, "{text}");
+            assert_eq!(
+                layout.runs[0].glyphs[boundaries[0].glyph_ix].index,
+                first.len(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn avoids_a_row_containing_only_the_space_between_words() {
+        let layout = make_layout(vec![glyph_at(0., 0), glyph_at(1., 1), glyph_at(2., 2)]);
+        let boundaries = layout.compute_wrap_boundaries("a b", px(1.), None);
+        assert_eq!(
+            boundaries.as_slice(),
+            &[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 2
+            }]
+        );
+    }
 
     fn glyph_at(x: f32, index: usize) -> ShapedGlyph {
         ShapedGlyph {
