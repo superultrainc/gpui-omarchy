@@ -379,6 +379,23 @@ impl BidiRow {
         self.carets[ix.saturating_sub(1)].1
     }
 
+    /// The index whose caret is furthest toward the right or left edge of the row.
+    fn edge_index(&self, right: bool) -> usize {
+        let mut edge = self.carets[0];
+        for &caret in &self.carets[1..] {
+            let further = if right {
+                caret.1 > edge.1
+            } else {
+                caret.1 < edge.1
+            };
+            // On a tie, take the index that the paragraph direction puts on that side.
+            if further || (caret.1 == edge.1 && right != self.rtl) {
+                edge = caret;
+            }
+        }
+        edge.0
+    }
+
     fn closest_index_for_x(&self, x: Pixels) -> usize {
         self.carets
             .iter()
@@ -480,16 +497,11 @@ impl WrappedLineLayout {
             let Some(row) = self.bidi_rows.get(wrapped_line_ix) else {
                 return Err(0);
             };
-            let (left_end, right_end) = if row.rtl {
-                (row.layout.len, 0)
-            } else {
-                (0, row.layout.len)
-            };
             if position.x < Pixels::ZERO {
-                return Err(row.start + left_end);
+                return Err(row.start + row.edge_index(false));
             }
             if position.x >= row.layout.width {
-                return Err(row.start + right_end);
+                return Err(row.start + row.edge_index(true));
             }
             let local_index = if closest {
                 Some(row.closest_index_for_x(position.x))
@@ -498,7 +510,7 @@ impl WrappedLineLayout {
             };
             return local_index
                 .map(|index| row.start + index)
-                .ok_or(row.start + right_end);
+                .ok_or(row.start + row.edge_index(true));
         }
 
         let wrapped_line_start_index;
@@ -554,10 +566,11 @@ impl WrappedLineLayout {
     /// Returns the pixel position for the given byte index.
     pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
         if !self.bidi_rows.is_empty() {
+            // A wrap boundary index belongs to the end of the row before it, as below.
             let row_ix = self
                 .bidi_rows
-                .partition_point(|row| row.start <= index)
-                .checked_sub(1)?;
+                .partition_point(|row| row.start < index)
+                .saturating_sub(1);
             let row = &self.bidi_rows[row_ix];
             let local = index - row.start;
             if local > row.layout.len {
@@ -1469,18 +1482,21 @@ pub(super) mod tests {
             ..Default::default()
         };
         let height = px(10.);
-        let x = |index| ltr.position_for_index(index, height).unwrap();
-        assert_eq!(x(0), point(px(0.), px(0.)));
-        assert_eq!(x(2), point(px(2.), px(0.)));
-        assert_eq!(x(3), point(px(2.), height));
-        assert_eq!(x(5), point(px(1.), height));
-        assert_eq!(x(7), point(px(0.), height));
-        assert_eq!(ltr.position_for_index(8, height), None);
+        let at = |x: f32, row: usize| point(px(x), height * row);
+        let position = |layout: &WrappedLineLayout, index| layout.position_for_index(index, height);
+        assert_eq!(position(&ltr, 0), Some(at(0., 0)));
+        assert_eq!(position(&ltr, 2), Some(at(2., 0)));
+        // The wrap boundary index draws at the end of the row before it.
+        assert_eq!(position(&ltr, 3), Some(at(3., 0)));
+        assert_eq!(position(&ltr, 5), Some(at(1., 1)));
+        assert_eq!(position(&ltr, 7), Some(at(0., 1)));
+        assert_eq!(position(&ltr, 8), None);
         let hit = |x: f32, row: f32| point(px(x), height * row + px(1.));
         assert_eq!(ltr.index_for_position(hit(-1., 0.), height), Err(0));
         assert_eq!(ltr.index_for_position(hit(5., 0.), height), Err(3));
-        assert_eq!(ltr.index_for_position(hit(-1., 1.), height), Err(3));
-        assert_eq!(ltr.index_for_position(hit(5., 1.), height), Err(7));
+        // A row edge hit returns the index whose caret is drawn at that edge.
+        assert_eq!(ltr.index_for_position(hit(-1., 1.), height), Err(7));
+        assert_eq!(ltr.index_for_position(hit(5., 1.), height), Err(3));
         assert_eq!(ltr.closest_index_for_position(hit(2.9, 0.), height), Ok(3));
         assert_eq!(ltr.closest_index_for_position(hit(0.1, 1.), height), Ok(7));
         assert_eq!(ltr.index_for_position(hit(0.5, 1.), height), Ok(5));
@@ -1493,14 +1509,24 @@ pub(super) mod tests {
             ],
             ..Default::default()
         };
-        let x = |index| rtl.position_for_index(index, height).unwrap().x;
-        assert_eq!([x(0), x(2), x(4)], [px(3.), px(2.), px(1.)]);
-        assert_eq!([x(5), x(6), x(7)], [px(0.), px(1.), px(2.)]);
+        let x = |index| position(&rtl, index).unwrap();
+        assert_eq!(
+            [x(0), x(2), x(4), x(5)],
+            [at(3., 0), at(2., 0), at(1., 0), at(0., 0)]
+        );
+        assert_eq!([x(6), x(7)], [at(1., 1), at(2., 1)]);
         assert_eq!(rtl.index_for_position(hit(-1., 0.), height), Err(5));
         assert_eq!(rtl.index_for_position(hit(5., 0.), height), Err(0));
-        assert_eq!(rtl.index_for_position(hit(-1., 1.), height), Err(7));
-        assert_eq!(rtl.index_for_position(hit(5., 1.), height), Err(5));
+        assert_eq!(rtl.index_for_position(hit(-1., 1.), height), Err(5));
+        assert_eq!(rtl.index_for_position(hit(5., 1.), height), Err(7));
         assert_eq!(rtl.closest_index_for_position(hit(2.9, 0.), height), Ok(0));
+
+        // Equal carets at an edge resolve by paragraph direction.
+        let tied = WrappedLineLayout {
+            bidi_rows: vec![bidi_row(0, &[(0., 0), (0., 3), (1., 4)], 5, true, &[2; 5])],
+            ..Default::default()
+        };
+        assert_eq!(tied.index_for_position(hit(-1., 0.), height), Err(3));
     }
 
     #[test]

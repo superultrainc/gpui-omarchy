@@ -1696,7 +1696,10 @@ mod tests {
                 first.len()
             );
             assert_eq!(position(0).y, px(0.), "{text}");
-            assert_eq!(position(first.len()).y, line_height, "{text}");
+            // The boundary index draws at the end of the first row, as on unwrapped rows.
+            assert_eq!(position(first.len()).y, px(0.), "{text}");
+            let second_start = first.len() + second.chars().next().unwrap().len_utf8();
+            assert_eq!(position(second_start).y, line_height, "{text}");
             assert_eq!(position(text.len() - 1).y, line_height, "{text}");
             assert!(
                 position(0).x > position(first.find(' ').unwrap() + 1).x,
@@ -1707,11 +1710,11 @@ mod tests {
                 .unwrap();
             assert!(left > 0 && left < first.len(), "{text}");
             if let Some(latin) = latin {
-                assert!(position(first.len()).x < position(first.len() + latin.len() - 1).x);
-                assert!(position(first.len()).x > position(text.find(rtl_word).unwrap()).x);
+                assert!(position(second_start).x < position(first.len() + latin.len() - 1).x);
+                assert!(position(second_start).x > position(text.find(rtl_word).unwrap()).x);
             } else {
                 assert!(
-                    position(first.len()).x > position(text.len() - 1).x,
+                    position(second_start).x > position(text.len() - 1).x,
                     "{text}"
                 );
             }
@@ -1730,7 +1733,7 @@ mod tests {
 
     #[cfg(all(target_os = "linux", feature = "font-kit"))]
     #[test]
-    fn wrapped_bidi_row_ends_follow_paragraph_direction() -> Result<()> {
+    fn wrapped_bidi_row_ends_follow_text_direction() -> Result<()> {
         use gpui::{TextRun, TextSystem, WindowTextSystem, point, px};
 
         let platform = Arc::new(CosmicTextSystem::new("DejaVu Sans"));
@@ -1742,7 +1745,12 @@ mod tests {
         let font_size = px(20.);
         let line_height = px(24.);
 
-        for (first, second) in [("hello שלום ", "world"), ("שלום hello ", "עולם")] {
+        // The last row's direction decides its end caret; row edge hits match drawn carets.
+        for (first, second, last_rtl) in [
+            ("hello שלום ", "world", false),
+            ("שלום hello ", "עולם", true),
+            ("hello ", "שלום", true),
+        ] {
             let text = format!("{first}{second}");
             let run = TextRun {
                 len: text.len(),
@@ -1766,24 +1774,23 @@ mod tests {
             )?;
             let line = &layout[0];
             assert_eq!(line.wrap_boundaries().len(), 1, "{text}");
+            let position = |index| line.position_for_index(index, line_height).unwrap();
             let last = text.char_indices().last().unwrap().0;
-            let end = line.position_for_index(text.len(), line_height).unwrap();
-            let before = line.position_for_index(last, line_height).unwrap();
+            let (end, before) = (position(text.len()), position(last));
             assert_eq!(end.y, line_height, "{text}");
-            let rtl = first.starts_with('ש');
-            if rtl {
+            if last_rtl {
                 assert!(end.x < before.x, "{text}");
             } else {
                 assert!(end.x > before.x, "{text}");
             }
 
             let row = line_height + px(1.);
-            let (left, right) = if rtl {
+            let hit = |x| line.index_for_position(point(px(x), row), line_height);
+            let (left, right) = if last_rtl {
                 (text.len(), first.len())
             } else {
                 (first.len(), text.len())
             };
-            let hit = |x| line.index_for_position(point(px(x), row), line_height);
             assert_eq!(hit(-1.), Err(left), "{text}");
             assert_eq!(hit(10_000.), Err(right), "{text}");
         }
