@@ -497,6 +497,7 @@ impl WrappedLineLayout {
             let Some(row) = self.bidi_rows.get(wrapped_line_ix) else {
                 return Err(0);
             };
+            // As on unwrapped rows, a row start index returned here draws on the row before.
             if position.x < Pixels::ZERO {
                 return Err(row.start + row.edge_index(false));
             }
@@ -1494,7 +1495,7 @@ pub(super) mod tests {
         let hit = |x: f32, row: f32| point(px(x), height * row + px(1.));
         assert_eq!(ltr.index_for_position(hit(-1., 0.), height), Err(0));
         assert_eq!(ltr.index_for_position(hit(5., 0.), height), Err(3));
-        // A row edge hit returns the index whose caret is drawn at that edge.
+        // An edge hit returns the index with the caret at that edge; 3 starts row 1, so draws on row 0.
         assert_eq!(ltr.index_for_position(hit(-1., 1.), height), Err(7));
         assert_eq!(ltr.index_for_position(hit(5., 1.), height), Err(3));
         assert_eq!(ltr.closest_index_for_position(hit(2.9, 0.), height), Ok(3));

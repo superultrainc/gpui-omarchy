@@ -1745,7 +1745,7 @@ mod tests {
         let font_size = px(20.);
         let line_height = px(24.);
 
-        // The last row's direction decides its end caret; row edge hits match drawn carets.
+        // The last row's direction decides its end caret and which index each edge hit returns.
         for (first, second, last_rtl) in [
             ("hello שלום ", "world", false),
             ("שלום hello ", "עולם", true),
