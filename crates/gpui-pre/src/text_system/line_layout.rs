@@ -497,7 +497,7 @@ impl WrappedLineLayout {
             let Some(row) = self.bidi_rows.get(wrapped_line_ix) else {
                 return Err(0);
             };
-            // As on unwrapped rows, a row start index returned here draws on the row before.
+            // As on wrapped lines without bidi text, a row start index draws on the row before.
             if position.x < Pixels::ZERO {
                 return Err(row.start + row.edge_index(false));
             }

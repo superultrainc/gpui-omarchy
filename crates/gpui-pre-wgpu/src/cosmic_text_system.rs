@@ -1696,7 +1696,7 @@ mod tests {
                 first.len()
             );
             assert_eq!(position(0).y, px(0.), "{text}");
-            // The boundary index draws at the end of the first row, as on unwrapped rows.
+            // The boundary index draws at the end of the first row, as without bidi text.
             assert_eq!(position(first.len()).y, px(0.), "{text}");
             let second_start = first.len() + second.chars().next().unwrap().len_utf8();
             assert_eq!(position(second_start).y, line_height, "{text}");
